@@ -2,130 +2,457 @@ name: CI
 
 on:
   push:
-    branches: [ master ]
+    branches:
+      - main
+      - master
+
   workflow_dispatch:
 
-# The release steps at the bottom need write access to the repository.
 permissions:
   contents: write
 
+concurrency:
+  group: ghostgram-ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
-    # macos-13 was retired by GitHub on 2025-12-04; jobs pinned to it never start.
-    # versions.json pins Xcode 27.x, which only the arm64 "xcode-27" image ships.
-    runs-on: xcode-27
+    name: Build Ghostgram IPA
+    runs-on: macos-latest
+    timeout-minutes: 360
+
+    defaults:
+      run:
+        shell: bash
+
+    env:
+      SOURCE_DIR: /Users/Shared/telegram-ios
+      BAZEL_USER_ROOT: /private/var/tmp/_bazel_ghostgram
+      CONFIG_PATH: build-system/appstore-configuration.json
+      CODESIGN_PATH: build-system/fake-codesigning
+
     steps:
-    - uses: actions/checkout@v2
-      with:
-        submodules: 'recursive'
-        fetch-depth: '0'
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+          persist-credentials: false
 
-    - name: Set active Xcode path
-      run: |
-        XCODE_VERSION=$(cat versions.json | python3 -c 'import json,sys;obj=json.load(sys.stdin);print(obj["xcode"]);')
-        XCODE_APP="/Applications/Xcode_$XCODE_VERSION.app"
-        if [ ! -d "$XCODE_APP" ]; then
-          echo "Xcode $XCODE_VERSION (from versions.json) is not installed on this runner. Installed:"
-          ls -d /Applications/Xcode*.app
-          exit 1
-        fi
-        sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+      - name: Show runner information
+        run: |
+          set -euo pipefail
+          echo "Runner OS: $RUNNER_OS"
+          echo "Runner architecture: $RUNNER_ARCH"
+          sw_vers
+          uname -m
+          df -h /
+          echo "Current Xcode:"
+          xcodebuild -version
+          echo "Python:"
+          python3 --version
+          echo "Required versions:"
+          cat versions.json
 
-    - name: Create canonical source directory
-      run: |
-        set -x
-        sudo mkdir -p /Users/Shared
-        cp -R $GITHUB_WORKSPACE /Users/Shared/
-        mv /Users/Shared/$(basename $GITHUB_WORKSPACE) /Users/Shared/telegram-ios
+      - name: Select required Xcode
+        run: |
+          set -euo pipefail
 
-    - name: Extend expired fake provisioning profiles
-      run: |
-        cd /Users/Shared/telegram-ios
-        # The fake profiles in the repo carry an ExpirationDate that is now in the past;
-        # rules_apple refuses them. Same-length edit (year + 10), so file size is unchanged.
-        find build-system/fake-codesigning -name '*.mobileprovision' | while read -r f; do
-          echo "== $f"
-          strings "$f" | grep -A1 ExpirationDate || true
-          perl -0777 -pi -e 's{(<key>ExpirationDate</key>\s*<date>)(\d{4})}{$1.($2+10)}ge' "$f"
-          strings "$f" | grep -A1 ExpirationDate || true
-        done
+          python3 <<'PY'
+          import glob
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
 
-    - name: Build the App
-      run: |
-        set -x
+          with open("versions.json", encoding="utf-8") as f:
+              versions = json.load(f)
 
-        # source code paths are included in the final binary, so we need to make them stable across builds
-        SOURCE_DIR=/Users/Shared/telegram-ios
-        # use canonical bazel root
-        BAZEL_USER_ROOT="/private/var/tmp/_bazel_containerhost"
+          required = str(versions.get("xcode", "")).strip()
 
-        cd $SOURCE_DIR
+          if not required:
+              print("::error::versions.json does not contain an Xcode version.")
+              sys.exit(1)
 
-        BUILD_NUMBER_OFFSET="$(cat build_number_offset)"
+          def normalized(version):
+              parts = version.split(".")
+              while len(parts) > 1 and parts[-1] == "0":
+                  parts.pop()
+              return ".".join(parts)
 
-        export APP_VERSION=$(cat versions.json | python3 -c 'import json,sys;obj=json.load(sys.stdin);print(obj["app"]);')
-        export COMMIT_COUNT=$(git rev-list --count HEAD)
-        export COMMIT_COUNT="$(($COMMIT_COUNT+$BUILD_NUMBER_OFFSET))"
-        export BUILD_NUMBER="$COMMIT_COUNT"
-        echo "BUILD_NUMBER=$(echo $BUILD_NUMBER)" >> $GITHUB_ENV
-        echo "APP_VERSION=$(echo $APP_VERSION)" >> $GITHUB_ENV
+          print(f"Required Xcode: {required}")
+          found = []
+          seen = set()
 
-        python3 build-system/Make/ImportCertificates.py --path build-system/fake-codesigning/certs
+          for app in sorted(glob.glob("/Applications/Xcode*.app")):
+              developer = os.path.join(app, "Contents", "Developer")
+              real_path = os.path.realpath(developer)
 
-        python3 -u build-system/Make/Make.py \
-          --bazelUserRoot="$BAZEL_USER_ROOT" \
-          build \
-          --configurationPath="build-system/appstore-configuration.json" \
-          --codesigningInformationPath=build-system/fake-codesigning \
-          --configuration=release_arm64 \
-          --buildNumber="$BUILD_NUMBER"
+              if real_path in seen:
+                  continue
+              seen.add(real_path)
 
-        # collect ipa
-        OUTPUT_PATH="build/artifacts"
-        rm -rf "$OUTPUT_PATH"
-        mkdir -p "$OUTPUT_PATH"
-        for f in bazel-out/applebin_ios-ios_arm*-opt-ST-*/bin/Telegram/Telegram.ipa; do
-          cp "$f" $OUTPUT_PATH/
-        done
+              env = os.environ.copy()
+              env["DEVELOPER_DIR"] = developer
 
-        # collect dsym
-        mkdir -p build/DSYMs
-        for f in bazel-out/applebin_ios-ios_arm*-opt-ST-*/bin/Telegram/*.dSYM; do
-          cp -R "$f" build/DSYMs/
-        done
-        zip -r "./$OUTPUT_PATH/Telegram.DSYMs.zip" build/DSYMs 1>/dev/null
+              result = subprocess.run(
+                  ["xcodebuild", "-version"],
+                  env=env,
+                  capture_output=True,
+                  text=True,
+              )
 
-    - name: Create Release
-      id: create_release
-      uses: actions/create-release@v1
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      with:
-        tag_name: build-${{ env.BUILD_NUMBER }}
-        release_name: Telegram ${{ env.APP_VERSION }} (${{ env.BUILD_NUMBER }})
-        body: |
-          An unsigned build of Telegram for iOS ${{ env.APP_VERSION }} (${{ env.BUILD_NUMBER }})
-        draft: false
-        prerelease: false
+              if result.returncode != 0:
+                  print(f"Cannot inspect {app}: {result.stderr}")
+                  continue
 
-    - name: Upload Release IPA
-      id: upload-release-ipa
-      uses: actions/upload-release-asset@v1
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      with:
-        upload_url: ${{ steps.create_release.outputs.upload_url }}
-        asset_path: /Users/Shared/telegram-ios/build/artifacts/Telegram.ipa
-        asset_name: Telegram.ipa
-        asset_content_type: application/zip
+              print(f"\n{app}\n{result.stdout.strip()}")
 
-    - name: Upload Release DSYM
-      id: upload-release-dsym
-      uses: actions/upload-release-asset@v1
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      with:
-        upload_url: ${{ steps.create_release.outputs.upload_url }}
-        asset_path: /Users/Shared/telegram-ios/build/artifacts/Telegram.DSYMs.zip
-        asset_name: Telegram.DSYMs.zip
-        asset_content_type: application/zip
+              match = re.search(
+                  r"^Xcode\s+(.+)$",
+                  result.stdout,
+                  re.MULTILINE,
+              )
+
+              if match:
+                  actual = match.group(1).strip()
+                  if normalized(actual) == normalized(required):
+                      found.append(developer)
+
+          if not found:
+              print(
+                  f"::error::Xcode {required} is not installed on this runner. "
+                  "Choose a runner image containing that version, or provide "
+                  "a configured self-hosted Mac."
+              )
+              sys.exit(1)
+
+          selected = found[0]
+
+          subprocess.run(
+              ["sudo", "xcode-select", "--switch", selected],
+              check=True,
+          )
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
+              f.write(f"DEVELOPER_DIR={selected}\n")
+          PY
+
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Prepare canonical source directory
+        run: |
+          set -euo pipefail
+
+          if [[ -e "$SOURCE_DIR" ]]; then
+            echo "::error::Destination already exists: $SOURCE_DIR"
+            exit 1
+          fi
+
+          sudo mkdir -p "$SOURCE_DIR"
+          sudo chown "$(id -u):$(id -g)" "$SOURCE_DIR"
+          rsync -a "$GITHUB_WORKSPACE/" "$SOURCE_DIR/"
+          git config --global --add safe.directory "$SOURCE_DIR"
+          mkdir -p "$SOURCE_DIR/build/artifacts"
+          mkdir -p "$SOURCE_DIR/build/logs"
+
+      - name: Check build inputs
+        run: |
+          set -euo pipefail
+          cd "$SOURCE_DIR"
+
+          for file in \
+            versions.json \
+            build_number_offset \
+            build-system/Make/Make.py \
+            build-system/Make/ImportCertificates.py \
+            build-system/GGXcodeConfig.sh \
+            build-system/GGBuild.sh \
+            "$CONFIG_PATH"
+          do
+            if [[ ! -f "$file" ]]; then
+              echo "::error::Required file is missing: $file"
+              exit 1
+            fi
+          done
+
+          for directory in \
+            "$CODESIGN_PATH/certs" \
+            "$CODESIGN_PATH/profiles"
+          do
+            if [[ ! -d "$directory" ]]; then
+              echo "::error::Required signing directory is missing: $directory"
+              exit 1
+            fi
+          done
+
+          python3 -m json.tool "$CONFIG_PATH" > /dev/null
+
+          python3 <<'PY'
+          import json
+          import os
+          import subprocess
+
+          with open("versions.json", encoding="utf-8") as f:
+              versions = json.load(f)
+
+          with open("build_number_offset", encoding="utf-8") as f:
+              offset = int(f.read().strip())
+
+          commits = int(subprocess.check_output(
+              ["git", "rev-list", "--count", "HEAD"],
+              text=True,
+          ).strip())
+
+          build_number = commits + offset
+
+          if build_number < 1:
+              raise SystemExit("Build number must be positive.")
+
+          app_version = str(versions["app"])
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
+              f.write(f"BUILD_NUMBER={build_number}\n")
+              f.write(f"APP_VERSION={app_version}\n")
+
+          print(f"App version: {app_version}")
+          print(f"Build number: {build_number}")
+          PY
+
+      - name: Check provisioning profile expiration
+        run: |
+          set -euo pipefail
+          cd "$SOURCE_DIR"
+
+          python3 <<'PY'
+          import datetime
+          import os
+          import pathlib
+          import plistlib
+          import subprocess
+          import sys
+
+          root = pathlib.Path(os.environ["CODESIGN_PATH"]) / "profiles"
+          profiles = sorted(root.rglob("*.mobileprovision"))
+
+          if not profiles:
+              print("::error::No provisioning profiles found.")
+              sys.exit(1)
+
+          now = datetime.datetime.now(datetime.timezone.utc)
+          failed = False
+
+          for path in profiles:
+              result = subprocess.run(
+                  ["security", "cms", "-D", "-i", str(path)],
+                  capture_output=True,
+              )
+
+              if result.returncode != 0:
+                  print(f"::error::Cannot decode provisioning profile: {path.name}")
+                  failed = True
+                  continue
+
+              try:
+                  profile = plistlib.loads(result.stdout)
+              except Exception as error:
+                  print(f"::error::Invalid profile {path.name}: {error}")
+                  failed = True
+                  continue
+
+              expiration = profile.get("ExpirationDate")
+
+              if not isinstance(expiration, datetime.datetime):
+                  print(f"::error::No expiration date in {path.name}")
+                  failed = True
+                  continue
+
+              if expiration.tzinfo is None:
+                  expiration = expiration.replace(tzinfo=datetime.timezone.utc)
+
+              print(f"{path.name}: expires {expiration.isoformat()}")
+
+              if expiration <= now:
+                  print(
+                      f"::error::Expired provisioning profile: {path.name}. "
+                      "Replace it with a valid profile."
+                  )
+                  failed = True
+
+          if failed:
+              sys.exit(1)
+          PY
+
+      - name: Configure Xcode and apply Ghostgram patches
+        run: |
+          set -euo pipefail
+          cd "$SOURCE_DIR"
+
+          bash build-system/GGXcodeConfig.sh \
+            2>&1 | tee build/logs/xcode-config.log
+
+          GG_PATCHES_ONLY=1 bash build-system/GGBuild.sh \
+            2>&1 | tee build/logs/patches.log
+
+      - name: Import build certificates
+        run: |
+          set -euo pipefail
+          cd "$SOURCE_DIR"
+
+          python3 build-system/Make/ImportCertificates.py \
+            --path "$CODESIGN_PATH/certs"
+
+      - name: Build IPA
+        run: |
+          set -euo pipefail
+          cd "$SOURCE_DIR"
+
+          python3 -u build-system/Make/Make.py \
+            --bazelUserRoot="$BAZEL_USER_ROOT" \
+            build \
+            --configurationPath="$CONFIG_PATH" \
+            --codesigningInformationPath="$CODESIGN_PATH" \
+            --configuration=release_arm64 \
+            --buildNumber="$BUILD_NUMBER" \
+            --outputBuildArtifactsPath="$SOURCE_DIR/build/artifacts" \
+            2>&1 | tee build/logs/build.log
+
+      - name: Verify and collect artifacts
+        run: |
+          set -euo pipefail
+          cd "$SOURCE_DIR"
+
+          python3 <<'PY'
+          import glob
+          import pathlib
+          import shutil
+          import subprocess
+
+          output = pathlib.Path("build/artifacts")
+          output.mkdir(parents=True, exist_ok=True)
+          ipa = output / "Telegram.ipa"
+
+          if not ipa.is_file():
+              candidates = [
+                  pathlib.Path(p)
+                  for p in glob.glob(
+                      "bazel-out/applebin_ios-ios_arm*-opt-ST-*/"
+                      "bin/Telegram/Telegram.ipa"
+                  )
+                  if pathlib.Path(p).is_file()
+              ]
+
+              if len(candidates) != 1:
+                  raise SystemExit(
+                      "Expected one Telegram.ipa, found "
+                      f"{len(candidates)}."
+                  )
+
+              shutil.copy2(candidates[0], ipa)
+
+          if ipa.stat().st_size == 0:
+              raise SystemExit("Telegram.ipa is empty.")
+
+          subprocess.run(["unzip", "-tq", str(ipa)], check=True)
+
+          dsym_zip = output / "Telegram.DSYMs.zip"
+
+          if not dsym_zip.exists():
+              candidates = [
+                  pathlib.Path(p)
+                  for p in glob.glob(
+                      "bazel-out/applebin_ios-ios_arm*-opt-ST-*/"
+                      "bin/Telegram/*.dSYM"
+                  )
+                  if pathlib.Path(p).is_dir()
+              ]
+
+              if candidates:
+                  staging = pathlib.Path("build/dsym-staging")
+                  staging.mkdir(parents=True, exist_ok=True)
+
+                  for index, source in enumerate(candidates):
+                      target = staging / str(index) / source.name
+                      target.parent.mkdir(parents=True, exist_ok=True)
+                      shutil.copytree(source, target, dirs_exist_ok=True)
+
+                  subprocess.run(
+                      [
+                          "ditto",
+                          "-c",
+                          "-k",
+                          "--keepParent",
+                          str(staging),
+                          str(dsym_zip),
+                      ],
+                      check=True,
+                  )
+              else:
+                  print("::warning::No dSYM bundles found.")
+
+          print(f"IPA ready: {ipa} ({ipa.stat().st_size} bytes)")
+          PY
+
+          ls -lh build/artifacts
+
+      - name: Save build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ghostgram-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          path: /Users/Shared/telegram-ios/build/logs/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Save IPA and symbols as workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ghostgram-build-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            /Users/Shared/telegram-ios/build/artifacts/*.ipa
+            /Users/Shared/telegram-ios/build/artifacts/*.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          TAG="build-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          TITLE="Ghostgram ${APP_VERSION} (${BUILD_NUMBER})"
+          NOTES="$RUNNER_TEMP/ghostgram-release-notes.md"
+
+          cat > "$NOTES" <<EOF
+          Ghostgram CI build.
+
+          App version: ${APP_VERSION}
+          Build number: ${BUILD_NUMBER}
+          Commit: ${GITHUB_SHA}
+
+          Built using the repository's configured signing inputs.
+          EOF
+
+          shopt -s nullglob
+
+          ASSETS=(
+            "$SOURCE_DIR/build/artifacts/"*.ipa
+            "$SOURCE_DIR/build/artifacts/"*.zip
+          )
+
+          if (( ${#ASSETS[@]} == 0 )); then
+            echo "::error::No release assets found."
+            exit 1
+          fi
+
+          gh release create "$TAG" \
+            "${ASSETS[@]}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "$TITLE" \
+            --notes-file "$NOTES"
