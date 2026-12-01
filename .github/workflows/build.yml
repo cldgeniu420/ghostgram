@@ -38,6 +38,18 @@ jobs:
         cp -R $GITHUB_WORKSPACE /Users/Shared/
         mv /Users/Shared/$(basename $GITHUB_WORKSPACE) /Users/Shared/telegram-ios
 
+    - name: Extend expired fake provisioning profiles
+      run: |
+        cd /Users/Shared/telegram-ios
+        # The fake profiles in the repo carry an ExpirationDate that is now in the past;
+        # rules_apple refuses them. Same-length edit (year + 10), so file size is unchanged.
+        find build-system/fake-codesigning -name '*.mobileprovision' | while read -r f; do
+          echo "== $f"
+          strings "$f" | grep -A1 ExpirationDate || true
+          perl -0777 -pi -e 's{(<key>ExpirationDate</key>\s*<date>)(\d{4})}{$1.($2+10)}ge' "$f"
+          strings "$f" | grep -A1 ExpirationDate || true
+        done
+
     - name: Build the App
       run: |
         set -x
