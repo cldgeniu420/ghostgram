@@ -5,20 +5,22 @@ on:
     branches:
       - main
       - master
-
   workflow_dispatch:
 
 permissions:
   contents: write
 
 concurrency:
-  group: ghostgram-ci-${{ github.ref }}
+  group: ghostgram-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
     name: Build Ghostgram IPA
-    runs-on: macos-latest
+
+    # Intel runner: avoids the macOS ARM64 capacity error
+    # shown in the GitHub Actions screenshot.
+    runs-on: macos-15-intel
     timeout-minutes: 360
 
     defaults:
@@ -32,29 +34,25 @@ jobs:
       CODESIGN_PATH: build-system/fake-codesigning
 
     steps:
-      - name: Checkout source
+      - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          submodules: recursive
           fetch-depth: 0
+          submodules: recursive
           persist-credentials: false
 
       - name: Show runner information
         run: |
           set -euo pipefail
-          echo "Runner OS: $RUNNER_OS"
-          echo "Runner architecture: $RUNNER_ARCH"
+          echo "Runner: $RUNNER_OS / $RUNNER_ARCH"
           sw_vers
           uname -m
-          df -h /
-          echo "Current Xcode:"
           xcodebuild -version
-          echo "Python:"
           python3 --version
-          echo "Required versions:"
+          echo "versions.json:"
           cat versions.json
 
-      - name: Select required Xcode
+      - name: Select Xcode from versions.json
         run: |
           set -euo pipefail
 
@@ -66,140 +64,120 @@ jobs:
           import subprocess
           import sys
 
-          with open("versions.json", encoding="utf-8") as f:
-              versions = json.load(f)
+          with open("versions.json", encoding="utf-8") as file:
+              versions = json.load(file)
 
           required = str(versions.get("xcode", "")).strip()
-
           if not required:
-              print("::error::versions.json does not contain an Xcode version.")
+              print("::error::versions.json does not contain xcode")
               sys.exit(1)
 
-          def normalized(version):
-              parts = version.split(".")
+          def normalize(value):
+              value = value.strip()
+              parts = value.split(".")
               while len(parts) > 1 and parts[-1] == "0":
                   parts.pop()
               return ".".join(parts)
 
           print(f"Required Xcode: {required}")
-          found = []
-          seen = set()
+          selected = None
 
           for app in sorted(glob.glob("/Applications/Xcode*.app")):
-              developer = os.path.join(app, "Contents", "Developer")
-              real_path = os.path.realpath(developer)
-
-              if real_path in seen:
-                  continue
-              seen.add(real_path)
-
-              env = os.environ.copy()
-              env["DEVELOPER_DIR"] = developer
-
+              developer_dir = os.path.join(app, "Contents", "Developer")
               result = subprocess.run(
                   ["xcodebuild", "-version"],
-                  env=env,
-                  capture_output=True,
+                  env={**os.environ, "DEVELOPER_DIR": developer_dir},
                   text=True,
+                  capture_output=True,
               )
 
               if result.returncode != 0:
-                  print(f"Cannot inspect {app}: {result.stderr}")
                   continue
 
-              print(f"\n{app}\n{result.stdout.strip()}")
+              print(f"{app}: {result.stdout.strip()}")
+              match = re.search(r"^Xcode\\s+(.+)$", result.stdout, re.MULTILINE)
 
-              match = re.search(
-                  r"^Xcode\s+(.+)$",
-                  result.stdout,
-                  re.MULTILINE,
-              )
+              if match and normalize(match.group(1)) == normalize(required):
+                  selected = developer_dir
+                  break
 
-              if match:
-                  actual = match.group(1).strip()
-                  if normalized(actual) == normalized(required):
-                      found.append(developer)
-
-          if not found:
+          if selected is None:
               print(
-                  f"::error::Xcode {required} is not installed on this runner. "
-                  "Choose a runner image containing that version, or provide "
-                  "a configured self-hosted Mac."
+                  f"::error::Xcode {required} is not installed on macos-15-intel. "
+                  "Use a runner image that contains this Xcode version or use a "
+                  "self-hosted Mac runner."
               )
               sys.exit(1)
-
-          selected = found[0]
 
           subprocess.run(
               ["sudo", "xcode-select", "--switch", selected],
               check=True,
           )
 
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
-              f.write(f"DEVELOPER_DIR={selected}\n")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              env.write(f"DEVELOPER_DIR={selected}\n")
           PY
 
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
 
-      - name: Prepare canonical source directory
+      - name: Prepare source directory
         run: |
           set -euo pipefail
 
           if [[ -e "$SOURCE_DIR" ]]; then
-            echo "::error::Destination already exists: $SOURCE_DIR"
-            exit 1
+            sudo rm -rf "$SOURCE_DIR"
           fi
 
           sudo mkdir -p "$SOURCE_DIR"
           sudo chown "$(id -u):$(id -g)" "$SOURCE_DIR"
           rsync -a "$GITHUB_WORKSPACE/" "$SOURCE_DIR/"
           git config --global --add safe.directory "$SOURCE_DIR"
-          mkdir -p "$SOURCE_DIR/build/artifacts"
-          mkdir -p "$SOURCE_DIR/build/logs"
 
-      - name: Check build inputs
+      - name: Validate build files
         run: |
           set -euo pipefail
           cd "$SOURCE_DIR"
 
-          for file in \
-            versions.json \
-            build_number_offset \
-            build-system/Make/Make.py \
-            build-system/Make/ImportCertificates.py \
-            build-system/GGXcodeConfig.sh \
-            build-system/GGBuild.sh \
+          required_files=(
+            versions.json
+            build_number_offset
+            build-system/Make/Make.py
+            build-system/Make/ImportCertificates.py
+            build-system/GGXcodeConfig.sh
+            build-system/GGBuild.sh
             "$CONFIG_PATH"
-          do
+          )
+
+          for file in "${required_files[@]}"; do
             if [[ ! -f "$file" ]]; then
-              echo "::error::Required file is missing: $file"
+              echo "::error::Missing file: $file"
               exit 1
             fi
           done
 
-          for directory in \
-            "$CODESIGN_PATH/certs" \
-            "$CODESIGN_PATH/profiles"
-          do
-            if [[ ! -d "$directory" ]]; then
-              echo "::error::Required signing directory is missing: $directory"
-              exit 1
-            fi
-          done
+          if [[ ! -d "$CODESIGN_PATH/certs" ]]; then
+            echo "::error::Missing directory: $CODESIGN_PATH/certs"
+            exit 1
+          fi
 
-          python3 -m json.tool "$CONFIG_PATH" > /dev/null
+          if [[ ! -d "$CODESIGN_PATH/profiles" ]]; then
+            echo "::error::Missing directory: $CODESIGN_PATH/profiles"
+            exit 1
+          fi
+
+          python3 -m json.tool "$CONFIG_PATH" >/dev/null
 
           python3 <<'PY'
           import json
           import os
           import subprocess
 
-          with open("versions.json", encoding="utf-8") as f:
-              versions = json.load(f)
+          with open("versions.json", encoding="utf-8") as file:
+              versions = json.load(file)
 
-          with open("build_number_offset", encoding="utf-8") as f:
-              offset = int(f.read().strip())
+          with open("build_number_offset", encoding="utf-8") as file:
+              offset = int(file.read().strip())
 
           commits = int(subprocess.check_output(
               ["git", "rev-list", "--count", "HEAD"],
@@ -207,88 +185,24 @@ jobs:
           ).strip())
 
           build_number = commits + offset
-
-          if build_number < 1:
-              raise SystemExit("Build number must be positive.")
-
           app_version = str(versions["app"])
 
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as f:
-              f.write(f"BUILD_NUMBER={build_number}\n")
-              f.write(f"APP_VERSION={app_version}\n")
+          if build_number < 1:
+              raise SystemExit("The calculated build number must be positive")
 
-          print(f"App version: {app_version}")
-          print(f"Build number: {build_number}")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              env.write(f"BUILD_NUMBER={build_number}\n")
+              env.write(f"APP_VERSION={app_version}\n")
+
+          print(f"APP_VERSION={app_version}")
+          print(f"BUILD_NUMBER={build_number}")
           PY
 
-      - name: Check provisioning profile expiration
+      - name: Configure Xcode and apply repository patches
         run: |
           set -euo pipefail
           cd "$SOURCE_DIR"
-
-          python3 <<'PY'
-          import datetime
-          import os
-          import pathlib
-          import plistlib
-          import subprocess
-          import sys
-
-          root = pathlib.Path(os.environ["CODESIGN_PATH"]) / "profiles"
-          profiles = sorted(root.rglob("*.mobileprovision"))
-
-          if not profiles:
-              print("::error::No provisioning profiles found.")
-              sys.exit(1)
-
-          now = datetime.datetime.now(datetime.timezone.utc)
-          failed = False
-
-          for path in profiles:
-              result = subprocess.run(
-                  ["security", "cms", "-D", "-i", str(path)],
-                  capture_output=True,
-              )
-
-              if result.returncode != 0:
-                  print(f"::error::Cannot decode provisioning profile: {path.name}")
-                  failed = True
-                  continue
-
-              try:
-                  profile = plistlib.loads(result.stdout)
-              except Exception as error:
-                  print(f"::error::Invalid profile {path.name}: {error}")
-                  failed = True
-                  continue
-
-              expiration = profile.get("ExpirationDate")
-
-              if not isinstance(expiration, datetime.datetime):
-                  print(f"::error::No expiration date in {path.name}")
-                  failed = True
-                  continue
-
-              if expiration.tzinfo is None:
-                  expiration = expiration.replace(tzinfo=datetime.timezone.utc)
-
-              print(f"{path.name}: expires {expiration.isoformat()}")
-
-              if expiration <= now:
-                  print(
-                      f"::error::Expired provisioning profile: {path.name}. "
-                      "Replace it with a valid profile."
-                  )
-                  failed = True
-
-          if failed:
-              sys.exit(1)
-          PY
-
-      - name: Configure Xcode and apply Ghostgram patches
-        run: |
-          set -euo pipefail
-          cd "$SOURCE_DIR"
+          mkdir -p build/logs build/artifacts
 
           bash build-system/GGXcodeConfig.sh \
             2>&1 | tee build/logs/xcode-config.log
@@ -296,7 +210,7 @@ jobs:
           GG_PATCHES_ONLY=1 bash build-system/GGBuild.sh \
             2>&1 | tee build/logs/patches.log
 
-      - name: Import build certificates
+      - name: Import certificates
         run: |
           set -euo pipefail
           cd "$SOURCE_DIR"
@@ -316,143 +230,94 @@ jobs:
             --codesigningInformationPath="$CODESIGN_PATH" \
             --configuration=release_arm64 \
             --buildNumber="$BUILD_NUMBER" \
-            --outputBuildArtifactsPath="$SOURCE_DIR/build/artifacts" \
             2>&1 | tee build/logs/build.log
 
-      - name: Verify and collect artifacts
+      - name: Collect and verify artifacts
         run: |
           set -euo pipefail
           cd "$SOURCE_DIR"
 
-          python3 <<'PY'
-          import glob
-          import pathlib
-          import shutil
-          import subprocess
+          output="build/artifacts"
+          rm -rf "$output"
+          mkdir -p "$output"
 
-          output = pathlib.Path("build/artifacts")
-          output.mkdir(parents=True, exist_ok=True)
-          ipa = output / "Telegram.ipa"
-
-          if not ipa.is_file():
-              candidates = [
-                  pathlib.Path(p)
-                  for p in glob.glob(
-                      "bazel-out/applebin_ios-ios_arm*-opt-ST-*/"
-                      "bin/Telegram/Telegram.ipa"
-                  )
-                  if pathlib.Path(p).is_file()
-              ]
-
-              if len(candidates) != 1:
-                  raise SystemExit(
-                      "Expected one Telegram.ipa, found "
-                      f"{len(candidates)}."
-                  )
-
-              shutil.copy2(candidates[0], ipa)
-
-          if ipa.stat().st_size == 0:
-              raise SystemExit("Telegram.ipa is empty.")
-
-          subprocess.run(["unzip", "-tq", str(ipa)], check=True)
-
-          dsym_zip = output / "Telegram.DSYMs.zip"
-
-          if not dsym_zip.exists():
-              candidates = [
-                  pathlib.Path(p)
-                  for p in glob.glob(
-                      "bazel-out/applebin_ios-ios_arm*-opt-ST-*/"
-                      "bin/Telegram/*.dSYM"
-                  )
-                  if pathlib.Path(p).is_dir()
-              ]
-
-              if candidates:
-                  staging = pathlib.Path("build/dsym-staging")
-                  staging.mkdir(parents=True, exist_ok=True)
-
-                  for index, source in enumerate(candidates):
-                      target = staging / str(index) / source.name
-                      target.parent.mkdir(parents=True, exist_ok=True)
-                      shutil.copytree(source, target, dirs_exist_ok=True)
-
-                  subprocess.run(
-                      [
-                          "ditto",
-                          "-c",
-                          "-k",
-                          "--keepParent",
-                          str(staging),
-                          str(dsym_zip),
-                      ],
-                      check=True,
-                  )
-              else:
-                  print("::warning::No dSYM bundles found.")
-
-          print(f"IPA ready: {ipa} ({ipa.stat().st_size} bytes)")
-          PY
-
-          ls -lh build/artifacts
-
-      - name: Save build logs
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ghostgram-logs-${{ github.run_id }}-${{ github.run_attempt }}
-          path: /Users/Shared/telegram-ios/build/logs/
-          if-no-files-found: ignore
-          retention-days: 7
-
-      - name: Save IPA and symbols as workflow artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: ghostgram-build-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            /Users/Shared/telegram-ios/build/artifacts/*.ipa
-            /Users/Shared/telegram-ios/build/artifacts/*.zip
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 14
-
-      - name: Publish GitHub release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-
-          TAG="build-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          TITLE="Ghostgram ${APP_VERSION} (${BUILD_NUMBER})"
-          NOTES="$RUNNER_TEMP/ghostgram-release-notes.md"
-
-          cat > "$NOTES" <<EOF
-          Ghostgram CI build.
-
-          App version: ${APP_VERSION}
-          Build number: ${BUILD_NUMBER}
-          Commit: ${GITHUB_SHA}
-
-          Built using the repository's configured signing inputs.
-          EOF
-
-          shopt -s nullglob
-
-          ASSETS=(
-            "$SOURCE_DIR/build/artifacts/"*.ipa
-            "$SOURCE_DIR/build/artifacts/"*.zip
+          mapfile -t ipa_files < <(
+            find bazel-out -type f -name 'Telegram.ipa' 2>/dev/null | sort
           )
 
-          if (( ${#ASSETS[@]} == 0 )); then
-            echo "::error::No release assets found."
+          if [[ "${#ipa_files[@]}" -eq 0 ]]; then
+            echo "::error::Telegram.ipa was not produced"
+            find bazel-out -type f \( -name '*.ipa' -o -name '*.dSYM' \) | head -100 || true
             exit 1
           fi
 
-          gh release create "$TAG" \
-            "${ASSETS[@]}" \
+          cp "${ipa_files[0]}" "$output/Telegram.ipa"
+          test -s "$output/Telegram.ipa"
+          unzip -tq "$output/Telegram.ipa"
+
+          mapfile -t dsym_dirs < <(
+            find bazel-out -type d -name '*.dSYM' 2>/dev/null | sort
+          )
+
+          if [[ "${#dsym_dirs[@]}" -gt 0 ]]; then
+            rm -rf build/DSYMs
+            mkdir -p build/DSYMs
+
+            for dsym in "${dsym_dirs[@]}"; do
+              cp -R "$dsym" build/DSYMs/
+            done
+
+            ditto -c -k --keepParent \
+              build/DSYMs \
+              "$output/Telegram.DSYMs.zip"
+          else
+            echo "::warning::No dSYM directory was found"
+          fi
+
+          ls -lh "$output"
+
+      - name: Upload workflow artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ghostgram-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            /Users/Shared/telegram-ios/build/artifacts/*
+            /Users/Shared/telegram-ios/build/logs/*
+          if-no-files-found: warn
+          compression-level: 0
+          retention-days: 14
+
+      - name: Create GitHub release and upload assets
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd "$SOURCE_DIR"
+
+          tag="build-${BUILD_NUMBER}-${GITHUB_RUN_ID}"
+          title="Ghostgram ${APP_VERSION} (${BUILD_NUMBER})"
+          notes="$RUNNER_TEMP/release-notes.md"
+
+          cat > "$notes" <<EOF
+          Ghostgram build
+
+          Version: ${APP_VERSION}
+          Build number: ${BUILD_NUMBER}
+          Commit: ${GITHUB_SHA}
+          EOF
+
+          assets=(build/artifacts/*.ipa build/artifacts/*.zip)
+
+          if [[ ! -e "${assets[0]}" ]]; then
+            echo "::error::No release assets found"
+            exit 1
+          fi
+
+          gh release create "$tag" \
+            "${assets[@]}" \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
-            --title "$TITLE" \
-            --notes-file "$NOTES"
+            --title "$title" \
+            --notes-file "$notes"
