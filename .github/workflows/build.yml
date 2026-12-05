@@ -1,153 +1,83 @@
+
 name: Build Ghostgram IPA
 
 on:
-
   workflow_dispatch:
 
 permissions:
-
   contents: write
 
 concurrency:
-
   group: ghostgram-${{ github.ref }}
-
   cancel-in-progress: true
 
 jobs:
-
   build:
-
     name: Build Ghostgram IPA
-
     runs-on: macos-15
-
     timeout-minutes: 360
 
     defaults:
-
       run:
-
         shell: bash
 
     env:
-
       SOURCE_DIR: /Users/Shared/telegram-ios
-
       BAZEL_USER_ROOT: /private/var/tmp/_bazel_ghostgram
-
       CONFIG_PATH: build-system/appstore-configuration.json
-
       CODESIGN_PATH: build-system/fake-codesigning
 
     steps:
-
       - name: Checkout repository
-
         uses: actions/checkout@v4
-
         with:
-
           fetch-depth: 0
-
           submodules: recursive
-
           persist-credentials: false
 
       - name: Show runner information
-
         run: |
-
           set -euo pipefail
 
           echo "Runner: $RUNNER_OS"
-
           echo "Architecture: $RUNNER_ARCH"
 
           sw_vers
-
           uname -m
-
           xcodebuild -version
-
           python3 --version
 
           echo "Installed Xcode versions:"
-
-          ls -d /Applications/Xcode*.app 2>/dev/null || true
-
-          echo "versions.json:"
-
-          cat versions.json
+          find /Applications -maxdepth 1 -type d -name "Xcode*.app" -print || true
 
       - name: Select available Xcode
-
         run: |
-
           set -euo pipefail
 
-          SELECTED_XCODE=""
+          DEVELOPER_PATH="$(xcode-select -p)"
 
-          for XCODE_PATH in \
-
-            /Applications/Xcode_16.4.app \
-
-            /Applications/Xcode_16.3.app \
-
-            /Applications/Xcode_16.2.app \
-
-            /Applications/Xcode_16.1.app \
-
-            /Applications/Xcode.app
-
-          do
-
-            if [ -d "$XCODE_PATH/Contents/Developer" ]; then
-
-              SELECTED_XCODE="$XCODE_PATH/Contents/Developer"
-
-              break
-
-            fi
-
-          done
-
-          if [ -z "$SELECTED_XCODE" ]; then
-
-            echo "::error::Не найден установленный Xcode."
-
-            ls -la /Applications
-
+          if [ ! -d "$DEVELOPER_PATH" ]; then
+            echo "::error::Путь к Xcode не найден: $DEVELOPER_PATH"
             exit 1
-
           fi
 
-          echo "Выбран Xcode:"
+          echo "Используется Xcode:"
+          echo "$DEVELOPER_PATH"
 
-          echo "$SELECTED_XCODE"
-
-          sudo xcode-select --switch "$SELECTED_XCODE"
-
-          echo "DEVELOPER_DIR=$SELECTED_XCODE" >> "$GITHUB_ENV"
+          echo "DEVELOPER_DIR=$DEVELOPER_PATH" >> "$GITHUB_ENV"
 
           xcodebuild -version
-
           xcrun --sdk iphoneos --show-sdk-version
 
       - name: Prepare source directory
-
         run: |
-
           set -euo pipefail
 
           if [ -e "$SOURCE_DIR" ]; then
-
             sudo rm -rf "$SOURCE_DIR"
-
           fi
 
           sudo mkdir -p "$SOURCE_DIR"
-
           sudo chown "$(id -u):$(id -g)" "$SOURCE_DIR"
 
           rsync -a "$GITHUB_WORKSPACE/" "$SOURCE_DIR/"
@@ -155,167 +85,111 @@ jobs:
           git config --global --add safe.directory "$SOURCE_DIR"
 
       - name: Validate build files
-
         run: |
-
           set -euo pipefail
 
           cd "$SOURCE_DIR"
 
           REQUIRED_FILES=(
-
             "versions.json"
-
             "build_number_offset"
-
             "build-system/Make/Make.py"
-
             "build-system/Make/ImportCertificates.py"
-
             "build-system/GGXcodeConfig.sh"
-
             "build-system/GGBuild.sh"
-
             "$CONFIG_PATH"
-
           )
 
           for FILE in "${REQUIRED_FILES[@]}"; do
-
             if [ ! -f "$FILE" ]; then
-
               echo "::error::Отсутствует файл: $FILE"
-
               exit 1
-
             fi
-
           done
 
           if [ ! -d "$CODESIGN_PATH/certs" ]; then
-
             echo "::error::Отсутствует папка: $CODESIGN_PATH/certs"
-
             exit 1
-
           fi
 
           if [ ! -d "$CODESIGN_PATH/profiles" ]; then
-
             echo "::error::Отсутствует папка: $CODESIGN_PATH/profiles"
-
             exit 1
-
           fi
 
           python3 -m json.tool "$CONFIG_PATH" > /dev/null
 
-          echo "Файлы проекта проверены."
+          echo "Все файлы проекта найдены."
 
       - name: Calculate build number
-
         run: |
-
           set -euo pipefail
 
           cd "$SOURCE_DIR"
 
-          APP_VERSION=$(python3 - <<'PY'
-
+          APP_VERSION="$(python3 -c '
           import json
-
           with open("versions.json", encoding="utf-8") as file:
-
               data = json.load(file)
-
           print(data["app"])
+          ')"
 
-          PY
-
-          )
-
-          OFFSET=$(cat build_number_offset)
-
-          COMMITS=$(git rev-list --count HEAD)
-
+          OFFSET="$(cat build_number_offset)"
+          COMMITS="$(git rev-list --count HEAD)"
           BUILD_NUMBER=$((COMMITS + OFFSET))
 
           if [ "$BUILD_NUMBER" -lt 1 ]; then
-
             echo "::error::Номер сборки должен быть положительным."
-
             exit 1
-
           fi
 
           echo "APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
-
           echo "BUILD_NUMBER=$BUILD_NUMBER" >> "$GITHUB_ENV"
 
           echo "Версия приложения: $APP_VERSION"
-
           echo "Номер сборки: $BUILD_NUMBER"
 
       - name: Configure Xcode and apply patches
-
         run: |
-
           set -euo pipefail
 
           cd "$SOURCE_DIR"
 
           mkdir -p build/logs
-
           mkdir -p build/artifacts
 
           bash build-system/GGXcodeConfig.sh \
-
             2>&1 | tee build/logs/xcode-config.log
 
           GG_PATCHES_ONLY=1 bash build-system/GGBuild.sh \
-
             2>&1 | tee build/logs/patches.log
 
       - name: Import certificates
-
         run: |
-
           set -euo pipefail
 
           cd "$SOURCE_DIR"
 
           python3 build-system/Make/ImportCertificates.py \
-
             --path "$CODESIGN_PATH/certs"
 
       - name: Build IPA
-
         run: |
-
           set -euo pipefail
 
           cd "$SOURCE_DIR"
 
           python3 -u build-system/Make/Make.py \
-
             --bazelUserRoot="$BAZEL_USER_ROOT" \
-
             build \
-
             --configurationPath="$CONFIG_PATH" \
-
             --codesigningInformationPath="$CODESIGN_PATH" \
-
             --configuration=release_arm64 \
-
             --buildNumber="$BUILD_NUMBER" \
-
             2>&1 | tee build/logs/build.log
 
-      - name: Find IPA
-
+      - name: Find and verify IPA
         run: |
-
           set -euo pipefail
 
           cd "$SOURCE_DIR"
@@ -323,129 +197,66 @@ jobs:
           OUTPUT_DIR="build/artifacts"
 
           rm -rf "$OUTPUT_DIR"
-
           mkdir -p "$OUTPUT_DIR"
 
-          IPA_FILE=""
-
-          while IFS= read -r FILE; do
-
-            IPA_FILE="$FILE"
-
-            break
-
-          done < <(find bazel-out -type f -name "*.ipa" 2>/dev/null | sort)
+          IPA_FILE="$(find bazel-out \
+            -type f \
+            -name "*.ipa" \
+            2>/dev/null \
+            | sort \
+            | head -n 1)"
 
           if [ -z "$IPA_FILE" ]; then
+            echo "::error::IPA-файл не найден."
 
-            echo "::error::IPA не найден."
-
-            echo "Найденные IPA и dSYM-файлы:"
-
-            find bazel-out -type f \
-
-              \( -name "*.ipa" -o -name "*.dSYM" \) \
-
-              2>/dev/null | head -100 || true
+            echo "Содержимое bazel-out:"
+            find bazel-out -type f 2>/dev/null | head -100 || true
 
             exit 1
-
           fi
 
           echo "Найден IPA:"
-
           echo "$IPA_FILE"
 
           cp "$IPA_FILE" "$OUTPUT_DIR/Ghostgram.ipa"
 
-          test -s "$OUTPUT_DIR/Ghostgram.ipa"
+          if [ ! -s "$OUTPUT_DIR/Ghostgram.ipa" ]; then
+            echo "::error::IPA-файл пустой."
+            exit 1
+          fi
 
           unzip -tq "$OUTPUT_DIR/Ghostgram.ipa"
 
-          echo "IPA успешно подготовлен:"
-
+          echo "IPA успешно создан:"
           ls -lh "$OUTPUT_DIR/Ghostgram.ipa"
 
-      - name: Collect logs
-
-        if: always()
-
-        run: |
-
-          set -euo pipefail
-
-          mkdir -p "$SOURCE_DIR/build/artifacts"
-
-          if [ -d "$SOURCE_DIR/build/logs" ]; then
-
-            echo "Логи сборки:"
-
-            find "$SOURCE_DIR/build/logs" -type f -maxdepth 2 -print
-
-          fi
-
       - name: Upload IPA and logs
-
         if: always()
-
         uses: actions/upload-artifact@v4
-
         with:
-
-          name: ghostgram-${{ github.run_id }}-${{ github.run_attempt }}
-
+          name: ghostgram-ipa-${{ github.run_id }}
           path: |
-
             /Users/Shared/telegram-ios/build/artifacts/*
-
             /Users/Shared/telegram-ios/build/logs/*
-
           if-no-files-found: warn
-
           compression-level: 0
-
           retention-days: 14
 
-      - name: Create GitHub release
-
+      - name: Create GitHub Release
         if: success()
-
         env:
-
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
         run: |
-
           set -euo pipefail
 
           cd "$SOURCE_DIR"
 
           TAG="build-${BUILD_NUMBER}-${GITHUB_RUN_ID}"
-
           TITLE="Ghostgram ${APP_VERSION} (${BUILD_NUMBER})"
 
-          NOTES="$RUNNER_TEMP/release-notes.md"
-
-          cat > "$NOTES" <<EOF
-
-          Ghostgram build
-
-          Version: ${APP_VERSION}
-
-          Build number: ${BUILD_NUMBER}
-
-          Commit: ${GITHUB_SHA}
-
-          EOF
-
           gh release create "$TAG" \
-
             build/artifacts/Ghostgram.ipa \
-
             --repo "$GITHUB_REPOSITORY" \
-
             --target "$GITHUB_SHA" \
-
             --title "$TITLE" \
-
-            --notes-file "$NOTES"
+            --notes "Ghostgram IPA build"
