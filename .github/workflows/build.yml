@@ -1,323 +1,451 @@
-name: CI
+name: Build Ghostgram IPA
 
 on:
-  push:
-    branches:
-      - main
-      - master
+
   workflow_dispatch:
 
 permissions:
+
   contents: write
 
 concurrency:
+
   group: ghostgram-${{ github.ref }}
+
   cancel-in-progress: true
 
 jobs:
+
   build:
+
     name: Build Ghostgram IPA
 
-    # Intel runner: avoids the macOS ARM64 capacity error
-    # shown in the GitHub Actions screenshot.
-    runs-on: macos-15-intel
+    runs-on: macos-15
+
     timeout-minutes: 360
 
     defaults:
+
       run:
+
         shell: bash
 
     env:
+
       SOURCE_DIR: /Users/Shared/telegram-ios
+
       BAZEL_USER_ROOT: /private/var/tmp/_bazel_ghostgram
+
       CONFIG_PATH: build-system/appstore-configuration.json
+
       CODESIGN_PATH: build-system/fake-codesigning
 
     steps:
+
       - name: Checkout repository
+
         uses: actions/checkout@v4
+
         with:
+
           fetch-depth: 0
+
           submodules: recursive
+
           persist-credentials: false
 
       - name: Show runner information
+
         run: |
+
           set -euo pipefail
-          echo "Runner: $RUNNER_OS / $RUNNER_ARCH"
+
+          echo "Runner: $RUNNER_OS"
+
+          echo "Architecture: $RUNNER_ARCH"
+
           sw_vers
+
           uname -m
+
           xcodebuild -version
+
           python3 --version
+
+          echo "Installed Xcode versions:"
+
+          ls -d /Applications/Xcode*.app 2>/dev/null || true
+
           echo "versions.json:"
+
           cat versions.json
 
-      - name: Select Xcode from versions.json
+      - name: Select available Xcode
+
         run: |
+
           set -euo pipefail
 
-          python3 <<'PY'
-          import glob
-          import json
-          import os
-          import re
-          import subprocess
-          import sys
+          SELECTED_XCODE=""
 
-          with open("versions.json", encoding="utf-8") as file:
-              versions = json.load(file)
+          for XCODE_PATH in \
 
-          required = str(versions.get("xcode", "")).strip()
-          if not required:
-              print("::error::versions.json does not contain xcode")
-              sys.exit(1)
+            /Applications/Xcode_16.4.app \
 
-          def normalize(value):
-              value = value.strip()
-              parts = value.split(".")
-              while len(parts) > 1 and parts[-1] == "0":
-                  parts.pop()
-              return ".".join(parts)
+            /Applications/Xcode_16.3.app \
 
-          print(f"Required Xcode: {required}")
-          selected = None
+            /Applications/Xcode_16.2.app \
 
-          for app in sorted(glob.glob("/Applications/Xcode*.app")):
-              developer_dir = os.path.join(app, "Contents", "Developer")
-              result = subprocess.run(
-                  ["xcodebuild", "-version"],
-                  env={**os.environ, "DEVELOPER_DIR": developer_dir},
-                  text=True,
-                  capture_output=True,
-              )
+            /Applications/Xcode_16.1.app \
 
-              if result.returncode != 0:
-                  continue
+            /Applications/Xcode.app
 
-              print(f"{app}: {result.stdout.strip()}")
-              match = re.search(r"^Xcode\\s+(.+)$", result.stdout, re.MULTILINE)
+          do
 
-              if match and normalize(match.group(1)) == normalize(required):
-                  selected = developer_dir
-                  break
+            if [ -d "$XCODE_PATH/Contents/Developer" ]; then
 
-          if selected is None:
-              print(
-                  f"::error::Xcode {required} is not installed on macos-15-intel. "
-                  "Use a runner image that contains this Xcode version or use a "
-                  "self-hosted Mac runner."
-              )
-              sys.exit(1)
+              SELECTED_XCODE="$XCODE_PATH/Contents/Developer"
 
-          subprocess.run(
-              ["sudo", "xcode-select", "--switch", selected],
-              check=True,
-          )
+              break
 
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
-              env.write(f"DEVELOPER_DIR={selected}\n")
-          PY
+            fi
+
+          done
+
+          if [ -z "$SELECTED_XCODE" ]; then
+
+            echo "::error::Не найден установленный Xcode."
+
+            ls -la /Applications
+
+            exit 1
+
+          fi
+
+          echo "Выбран Xcode:"
+
+          echo "$SELECTED_XCODE"
+
+          sudo xcode-select --switch "$SELECTED_XCODE"
+
+          echo "DEVELOPER_DIR=$SELECTED_XCODE" >> "$GITHUB_ENV"
 
           xcodebuild -version
+
           xcrun --sdk iphoneos --show-sdk-version
 
       - name: Prepare source directory
+
         run: |
+
           set -euo pipefail
 
-          if [[ -e "$SOURCE_DIR" ]]; then
+          if [ -e "$SOURCE_DIR" ]; then
+
             sudo rm -rf "$SOURCE_DIR"
+
           fi
 
           sudo mkdir -p "$SOURCE_DIR"
+
           sudo chown "$(id -u):$(id -g)" "$SOURCE_DIR"
+
           rsync -a "$GITHUB_WORKSPACE/" "$SOURCE_DIR/"
+
           git config --global --add safe.directory "$SOURCE_DIR"
 
       - name: Validate build files
+
         run: |
+
           set -euo pipefail
+
           cd "$SOURCE_DIR"
 
-          required_files=(
-            versions.json
-            build_number_offset
-            build-system/Make/Make.py
-            build-system/Make/ImportCertificates.py
-            build-system/GGXcodeConfig.sh
-            build-system/GGBuild.sh
+          REQUIRED_FILES=(
+
+            "versions.json"
+
+            "build_number_offset"
+
+            "build-system/Make/Make.py"
+
+            "build-system/Make/ImportCertificates.py"
+
+            "build-system/GGXcodeConfig.sh"
+
+            "build-system/GGBuild.sh"
+
             "$CONFIG_PATH"
+
           )
 
-          for file in "${required_files[@]}"; do
-            if [[ ! -f "$file" ]]; then
-              echo "::error::Missing file: $file"
+          for FILE in "${REQUIRED_FILES[@]}"; do
+
+            if [ ! -f "$FILE" ]; then
+
+              echo "::error::Отсутствует файл: $FILE"
+
               exit 1
+
             fi
+
           done
 
-          if [[ ! -d "$CODESIGN_PATH/certs" ]]; then
-            echo "::error::Missing directory: $CODESIGN_PATH/certs"
+          if [ ! -d "$CODESIGN_PATH/certs" ]; then
+
+            echo "::error::Отсутствует папка: $CODESIGN_PATH/certs"
+
             exit 1
+
           fi
 
-          if [[ ! -d "$CODESIGN_PATH/profiles" ]]; then
-            echo "::error::Missing directory: $CODESIGN_PATH/profiles"
+          if [ ! -d "$CODESIGN_PATH/profiles" ]; then
+
+            echo "::error::Отсутствует папка: $CODESIGN_PATH/profiles"
+
             exit 1
+
           fi
 
-          python3 -m json.tool "$CONFIG_PATH" >/dev/null
+          python3 -m json.tool "$CONFIG_PATH" > /dev/null
 
-          python3 <<'PY'
+          echo "Файлы проекта проверены."
+
+      - name: Calculate build number
+
+        run: |
+
+          set -euo pipefail
+
+          cd "$SOURCE_DIR"
+
+          APP_VERSION=$(python3 - <<'PY'
+
           import json
-          import os
-          import subprocess
 
           with open("versions.json", encoding="utf-8") as file:
-              versions = json.load(file)
 
-          with open("build_number_offset", encoding="utf-8") as file:
-              offset = int(file.read().strip())
+              data = json.load(file)
 
-          commits = int(subprocess.check_output(
-              ["git", "rev-list", "--count", "HEAD"],
-              text=True,
-          ).strip())
+          print(data["app"])
 
-          build_number = commits + offset
-          app_version = str(versions["app"])
-
-          if build_number < 1:
-              raise SystemExit("The calculated build number must be positive")
-
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
-              env.write(f"BUILD_NUMBER={build_number}\n")
-              env.write(f"APP_VERSION={app_version}\n")
-
-          print(f"APP_VERSION={app_version}")
-          print(f"BUILD_NUMBER={build_number}")
           PY
 
-      - name: Configure Xcode and apply repository patches
+          )
+
+          OFFSET=$(cat build_number_offset)
+
+          COMMITS=$(git rev-list --count HEAD)
+
+          BUILD_NUMBER=$((COMMITS + OFFSET))
+
+          if [ "$BUILD_NUMBER" -lt 1 ]; then
+
+            echo "::error::Номер сборки должен быть положительным."
+
+            exit 1
+
+          fi
+
+          echo "APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
+
+          echo "BUILD_NUMBER=$BUILD_NUMBER" >> "$GITHUB_ENV"
+
+          echo "Версия приложения: $APP_VERSION"
+
+          echo "Номер сборки: $BUILD_NUMBER"
+
+      - name: Configure Xcode and apply patches
+
         run: |
+
           set -euo pipefail
+
           cd "$SOURCE_DIR"
-          mkdir -p build/logs build/artifacts
+
+          mkdir -p build/logs
+
+          mkdir -p build/artifacts
 
           bash build-system/GGXcodeConfig.sh \
+
             2>&1 | tee build/logs/xcode-config.log
 
           GG_PATCHES_ONLY=1 bash build-system/GGBuild.sh \
+
             2>&1 | tee build/logs/patches.log
 
       - name: Import certificates
+
         run: |
+
           set -euo pipefail
+
           cd "$SOURCE_DIR"
 
           python3 build-system/Make/ImportCertificates.py \
+
             --path "$CODESIGN_PATH/certs"
 
       - name: Build IPA
+
         run: |
+
           set -euo pipefail
+
           cd "$SOURCE_DIR"
 
           python3 -u build-system/Make/Make.py \
+
             --bazelUserRoot="$BAZEL_USER_ROOT" \
+
             build \
+
             --configurationPath="$CONFIG_PATH" \
+
             --codesigningInformationPath="$CODESIGN_PATH" \
+
             --configuration=release_arm64 \
+
             --buildNumber="$BUILD_NUMBER" \
+
             2>&1 | tee build/logs/build.log
 
-      - name: Collect and verify artifacts
+      - name: Find IPA
+
         run: |
+
           set -euo pipefail
+
           cd "$SOURCE_DIR"
 
-          output="build/artifacts"
-          rm -rf "$output"
-          mkdir -p "$output"
+          OUTPUT_DIR="build/artifacts"
 
-          mapfile -t ipa_files < <(
-            find bazel-out -type f -name 'Telegram.ipa' 2>/dev/null | sort
-          )
+          rm -rf "$OUTPUT_DIR"
 
-          if [[ "${#ipa_files[@]}" -eq 0 ]]; then
-            echo "::error::Telegram.ipa was not produced"
-            find bazel-out -type f \( -name '*.ipa' -o -name '*.dSYM' \) | head -100 || true
+          mkdir -p "$OUTPUT_DIR"
+
+          IPA_FILE=""
+
+          while IFS= read -r FILE; do
+
+            IPA_FILE="$FILE"
+
+            break
+
+          done < <(find bazel-out -type f -name "*.ipa" 2>/dev/null | sort)
+
+          if [ -z "$IPA_FILE" ]; then
+
+            echo "::error::IPA не найден."
+
+            echo "Найденные IPA и dSYM-файлы:"
+
+            find bazel-out -type f \
+
+              \( -name "*.ipa" -o -name "*.dSYM" \) \
+
+              2>/dev/null | head -100 || true
+
             exit 1
+
           fi
 
-          cp "${ipa_files[0]}" "$output/Telegram.ipa"
-          test -s "$output/Telegram.ipa"
-          unzip -tq "$output/Telegram.ipa"
+          echo "Найден IPA:"
 
-          mapfile -t dsym_dirs < <(
-            find bazel-out -type d -name '*.dSYM' 2>/dev/null | sort
-          )
+          echo "$IPA_FILE"
 
-          if [[ "${#dsym_dirs[@]}" -gt 0 ]]; then
-            rm -rf build/DSYMs
-            mkdir -p build/DSYMs
+          cp "$IPA_FILE" "$OUTPUT_DIR/Ghostgram.ipa"
 
-            for dsym in "${dsym_dirs[@]}"; do
-              cp -R "$dsym" build/DSYMs/
-            done
+          test -s "$OUTPUT_DIR/Ghostgram.ipa"
 
-            ditto -c -k --keepParent \
-              build/DSYMs \
-              "$output/Telegram.DSYMs.zip"
-          else
-            echo "::warning::No dSYM directory was found"
-          fi
+          unzip -tq "$OUTPUT_DIR/Ghostgram.ipa"
 
-          ls -lh "$output"
+          echo "IPA успешно подготовлен:"
 
-      - name: Upload workflow artifacts
+          ls -lh "$OUTPUT_DIR/Ghostgram.ipa"
+
+      - name: Collect logs
+
         if: always()
+
+        run: |
+
+          set -euo pipefail
+
+          mkdir -p "$SOURCE_DIR/build/artifacts"
+
+          if [ -d "$SOURCE_DIR/build/logs" ]; then
+
+            echo "Логи сборки:"
+
+            find "$SOURCE_DIR/build/logs" -type f -maxdepth 2 -print
+
+          fi
+
+      - name: Upload IPA and logs
+
+        if: always()
+
         uses: actions/upload-artifact@v4
+
         with:
+
           name: ghostgram-${{ github.run_id }}-${{ github.run_attempt }}
+
           path: |
+
             /Users/Shared/telegram-ios/build/artifacts/*
+
             /Users/Shared/telegram-ios/build/logs/*
+
           if-no-files-found: warn
+
           compression-level: 0
+
           retention-days: 14
 
-      - name: Create GitHub release and upload assets
+      - name: Create GitHub release
+
         if: success()
+
         env:
+
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
         run: |
+
           set -euo pipefail
+
           cd "$SOURCE_DIR"
 
-          tag="build-${BUILD_NUMBER}-${GITHUB_RUN_ID}"
-          title="Ghostgram ${APP_VERSION} (${BUILD_NUMBER})"
-          notes="$RUNNER_TEMP/release-notes.md"
+          TAG="build-${BUILD_NUMBER}-${GITHUB_RUN_ID}"
 
-          cat > "$notes" <<EOF
+          TITLE="Ghostgram ${APP_VERSION} (${BUILD_NUMBER})"
+
+          NOTES="$RUNNER_TEMP/release-notes.md"
+
+          cat > "$NOTES" <<EOF
+
           Ghostgram build
 
           Version: ${APP_VERSION}
+
           Build number: ${BUILD_NUMBER}
+
           Commit: ${GITHUB_SHA}
+
           EOF
 
-          assets=(build/artifacts/*.ipa build/artifacts/*.zip)
+          gh release create "$TAG" \
 
-          if [[ ! -e "${assets[0]}" ]]; then
-            echo "::error::No release assets found"
-            exit 1
-          fi
+            build/artifacts/Ghostgram.ipa \
 
-          gh release create "$tag" \
-            "${assets[@]}" \
             --repo "$GITHUB_REPOSITORY" \
+
             --target "$GITHUB_SHA" \
-            --title "$title" \
-            --notes-file "$notes"
+
+            --title "$TITLE" \
+
+            --notes-file "$NOTES"
